@@ -35,12 +35,57 @@
     return lo;
   }
 
+  // --- stockage : une clé par circuit ----------------------------------------------
+  const KEY_PREFIX = 'tdr.race.v1.';
+  const GHOST_KEY = 'tdr.ghost.v1';
+  function lsGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { window.localStorage.setItem(k, v); return true; } catch (e) { return false; } }
+  function lsKeys() {
+    const out = [];
+    try { const ls = window.localStorage; for (let i = 0; i < ls.length; i++) out.push(ls.key(i)); } catch (e) { /* */ }
+    return out;
+  }
+  // ancienne clé (avant track.id) : nom|longueur arrondie
+  function legacyKey(name, L) { return KEY_PREFIX + (name || 'track') + '|' + Math.round(L); }
+  // info = track ou entrée de TDR.TRACKS {id, name, lengthKm}
+  function keyFor(info) {
+    if (!info) return KEY_PREFIX + 'track';
+    if (info.id) return KEY_PREFIX + info.id;
+    return legacyKey(info.name, info.length > 0 ? info.length : (info.lengthKm || 0) * 1000);
+  }
+  // clé héritée la plus proche (la longueur exacte n'est pas toujours connue via TDR.TRACKS)
+  function findLegacyKey(info) {
+    if (!info || !info.name) return null;
+    if (info.length > 0) { const k = legacyKey(info.name, info.length); return lsGet(k) ? k : null; }
+    const pre = KEY_PREFIX + info.name + '|';
+    const want = (info.lengthKm || 0) * 1000;
+    let best = null, bestErr = Infinity;
+    lsKeys().forEach((k) => {
+      if (!k || k.indexOf(pre) !== 0) return;
+      const L = Number(k.slice(pre.length));
+      const err = want > 0 ? Math.abs(L - want) / want : 0;
+      if (err < 0.05 && err < bestErr) { best = k; bestErr = err; }
+    });
+    return best;
+  }
+  function readData(key) {
+    const s = key ? lsGet(key) : null;
+    let d = null;
+    try { d = s ? JSON.parse(s) : null; } catch (e) { d = null; }
+    return d && d.v === 1 ? d : null;
+  }
+  const bestCache = Object.create(null);
+  function clearBestCache() { Object.keys(bestCache).forEach((k) => { delete bestCache[k]; }); }
+
+  let ghostEnabled = lsGet(GHOST_KEY) !== 'off';
+
   class Race {
     constructor(track) {
       this.track = track;
       this.L = track && track.length > 0 ? track.length : 1;
-      const id = ((track && (track.id || track.name)) || 'track') + '|' + Math.round(this.L);
-      this.storeKey = 'tdr.race.v1.' + id;
+      this.storeKey = keyFor({ id: track && track.id, name: track && track.name, length: this.L });
+      this._legacyKey = track && track.id ? legacyKey(track.name, this.L) : null;
+      this._last = null;           // dernier tour bouclé (fantôme de repli tant qu'aucun tour valide)
       // records persistants (tous temps) et records de session
       this.bestLapTime = null;
       this.bestSectors = [null, null, null];
@@ -54,29 +99,38 @@
 
     // --- persistance ---------------------------------------------------------
     _load() {
-      let data = null;
-      try { const s = window.localStorage.getItem(this.storeKey); data = s ? JSON.parse(s) : null; } catch (e) { data = null; }
-      if (!data || data.v !== 1) return;
+      let data = readData(this.storeKey);
+      let migrated = false;
+      if (!data && this._legacyKey) { data = readData(this._legacyKey); migrated = !!data; } // record d'avant track.id
+      if (!data) return;
       if (isFinite(data.bestLap) && data.bestLap > 0) this.bestLapTime = data.bestLap;
       if (Array.isArray(data.bestSectors)) this.bestSectors = [0, 1, 2].map((i) => (isFinite(data.bestSectors[i]) && data.bestSectors[i] > 0 ? data.bestSectors[i] : null));
       if (data.ghost) this._best = prepareRef(data.ghost);
+      if (data.lastGhost && !this._best) this._last = prepareRef(data.lastGhost);
+      if (migrated) this._save(); // recopié sous la nouvelle clé (l'ancienne est laissée intacte)
     }
     _save() {
-      const g = this._best;
+      const pack = (g) => (g ? { t: g.t.map(r3), x: g.x.map(r2), y: g.y.map(r2), h: g.h.map(r3), d: g.d.map(r2) } : null);
       const data = {
         v: 1,
         bestLap: this.bestLapTime,
         bestSectors: this.bestSectors,
-        ghost: g ? { t: g.t.map(r3), x: g.x.map(r2), y: g.y.map(r2), h: g.h.map(r3), d: g.d.map(r2) } : null,
+        ghost: pack(this._best),
+        lastGhost: this._best ? null : pack(this._last), // repli tant qu'aucun tour valide
       };
-      try { window.localStorage.setItem(this.storeKey, JSON.stringify(data)); }
-      catch (e) { // quota : on garde au moins les temps
-        try { data.ghost = null; window.localStorage.setItem(this.storeKey, JSON.stringify(data)); } catch (e2) { /* pas de stockage */ }
+      if (!lsSet(this.storeKey, JSON.stringify(data))) { // quota : on garde au moins les temps
+        data.ghost = null; data.lastGhost = null;
+        lsSet(this.storeKey, JSON.stringify(data));
       }
+      clearBestCache();
     }
     clearRecords() {
-      try { window.localStorage.removeItem(this.storeKey); } catch (e) { /* */ }
-      this.bestLapTime = null; this.bestSectors = [null, null, null]; this._best = null;
+      try {
+        window.localStorage.removeItem(this.storeKey);
+        if (this._legacyKey) window.localStorage.removeItem(this._legacyKey);
+      } catch (e) { /* */ }
+      clearBestCache();
+      this.bestLapTime = null; this.bestSectors = [null, null, null]; this._best = null; this._last = null;
       this.sessionBestLap = null; this.sessionBestSectors = [null, null, null]; this.laps = [];
       this.reset();
     }
@@ -216,22 +270,29 @@
       this.lastSectorTimes = this.sectorTimes.slice();
       this.lastSectorColors = this.sectorColors.slice();
 
+      // dernier échantillon exactement sur la ligne
+      const r = this._rec;
+      r.t.push(lapTime); r.x.push(car.x); r.y.push(car.y); r.h.push(car.heading || 0); r.d.push(this.L);
+      const ft = TDR.util.formatTime(lapTime);
       let saved = false;
       if (valid) {
         if (this.sessionBestLap == null || lapTime < this.sessionBestLap) this.sessionBestLap = lapTime;
         if (this.bestLapTime == null || lapTime < this.bestLapTime) {
           this.bestLapTime = lapTime;
-          // dernier échantillon exactement sur la ligne
-          const r = this._rec;
-          r.t.push(lapTime); r.x.push(car.x); r.y.push(car.y); r.h.push(car.heading || 0); r.d.push(this.L);
           this._best = prepareRef(r);
-          this._flash('MEILLEUR TOUR  ' + TDR.util.formatTime(lapTime), '#c86bff');
+          this._last = null;
+          this._flash('NOUVEAU RECORD  ' + ft + '  —  FANTÔME MIS À JOUR', '#c86bff');
         } else {
-          this._flash('TOUR  ' + TDR.util.formatTime(lapTime), '#ffffff');
+          this._flash('TOUR  ' + ft, '#ffffff');
         }
         saved = true;
+      } else if (!this._best) {
+        // aucun tour valide : le fantôme rejoue le dernier tour bouclé (le record reste vide)
+        const ref = prepareRef(r);
+        if (ref) { this._last = ref; saved = true; }
+        this._flash('TOUR INVALIDE  ' + ft + '  —  FANTÔME ENREGISTRÉ', '#ff4d4d');
       } else {
-        this._flash('TOUR INVALIDE  ' + TDR.util.formatTime(lapTime), '#ff4d4d');
+        this._flash('TOUR INVALIDE  ' + ft, '#ff4d4d');
       }
       if (saved) this._save();
 
@@ -303,14 +364,17 @@
       this._updateRef(d);
     }
 
+    // référence du fantôme : meilleur tour valide, sinon dernier tour bouclé
+    get ghostSource() { return this._best ? 'best' : this._last ? 'last' : null; }
+
     _updateRef(d) {
-      const b = this._best;
-      if (!b) { this.ghost = null; this.delta = null; return; }
       const t = this.currentLapTime;
+      const g0 = this._best || this._last;
 
       // ghost (index qui avance, avec repli en recherche binaire)
-      if (t > b.duration) this.ghost = null;
+      if (!g0 || !ghostEnabled || t > g0.duration) this.ghost = null;
       else {
+        const b = g0;
         let i = this._ghostIdx;
         if (i >= b.t.length - 1 || b.t[i] > t) i = Math.max(0, lowerBound(b.t, t) - 1);
         while (i < b.t.length - 2 && b.t[i + 1] < t) i++;
@@ -323,8 +387,9 @@
         g.heading = b.h[i] + wrapAngle(b.h[i + 1] - b.h[i]) * f;
       }
 
-      // delta interpolé sur la distance parcourue dans le tour
-      if (d <= 0 || d > this.L) { this.delta = null; return; }
+      // delta interpolé sur la distance parcourue dans le tour (uniquement contre le record valide)
+      const b = this._best;
+      if (!b || d <= 0 || d > this.L) { this.delta = null; return; }
       const j = lowerBound(b.dm, d);
       if (j <= 0 || j >= b.dm.length) { this.delta = null; return; }
       const d0 = b.dm[j - 1], d1 = b.dm[j];
@@ -338,6 +403,26 @@
      state 'grid'|'running', lightsOn 0..5, lightsOutAt, jumpStart, clock,
      sector (0..2), sectorStart, sectorColors[3], lastSectorTimes[3], lastSectorColors[3], lastLapValid,
      sessionBestLap, sessionBestSectors[3], theoreticalBest, delta, offTrack, invalidReason,
-     laps[] (historique), message {text,color,at}. Méthode clearRecords() (efface localStorage). */
+     laps[] (historique), message {text,color,at}, ghostSource 'best'|'last'|null.
+     Méthode clearRecords() (efface localStorage).
+     Statiques : Race.bestFor(info) → meilleur temps valide enregistré (s) ou null, info = entrée de TDR.TRACKS ou track ;
+                 Race.ghostEnabled() / Race.setGhostEnabled(bool) (localStorage 'tdr.ghost.v1'). */
+  Race.keyFor = keyFor;
+  Race.bestFor = function (info) {
+    if (!info) return null;
+    let key = keyFor(info);
+    if (key in bestCache) return bestCache[key];
+    let data = readData(key);
+    if (!data && info.id) data = readData(findLegacyKey(info)); // record d'avant track.id (pas encore migré)
+    const v = data && isFinite(data.bestLap) && data.bestLap > 0 ? data.bestLap : null;
+    bestCache[key] = v;
+    return v;
+  };
+  Race.ghostEnabled = function () { return ghostEnabled; };
+  Race.setGhostEnabled = function (on) {
+    ghostEnabled = !!on;
+    lsSet(GHOST_KEY, ghostEnabled ? 'on' : 'off');
+    return ghostEnabled;
+  };
   TDR.Race = Race;
 })();

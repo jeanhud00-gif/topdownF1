@@ -17,9 +17,39 @@
   const PX = 1 / PPM;
   const MAX_TILES = 90;
   const SKID_CAP = 24000;
+  const MARGIN = 3 * TS;      // décor : domaine des tuiles élargi de 384 m au-delà des murs
+  const CG = 8;               // sol : échantillon tous les 8 px (2 m), interpolé
+  const NCG = Math.ceil(TSZ / CG) + 2;
+  const CGX = new Int32Array(TSZ), CGF = new Float32Array(TSZ);
+  for (let p = 0; p < TSZ; p++) { const f = (p + 0.5) / CG; CGX[p] = Math.floor(f); CGF[p] = f - CGX[p]; }
 
-  const OUT = [36, 62, 35];   // sol au-delà des barrières (doit être uni : sert aussi de fond)
-  const OUT_CSS = 'rgb(' + OUT.join(',') + ')';
+  // Ambiances visuelles par circuit (track.theme). out = fond au-delà du domaine des tuiles
+  // (le sol hors piste lui-même vient de TDR.Scenery.GROUND : bruit basse fréquence).
+  const THEMES = {
+    vallee: { out: [54, 82, 46], asphalt: [68, 70, 75], runoff: 'grass', barrier: 'rail', gravel: [198, 178, 136] },
+    port: {
+      out: [66, 67, 71], asphalt: [50, 52, 57], runoff: 'sidewalk', barrier: 'concrete', gravel: [150, 140, 120],
+      tecpro: true, streetMarks: true,
+    },
+    dunes: { out: [210, 180, 130], asphalt: [80, 78, 78], runoff: 'sand', barrier: 'rail', gravel: [168, 122, 88], drift: true },
+    // forêt enchantée en sucre : asphalte violet nuit pailleté, mousse pastel, billes de sucre,
+    // barrières de guimauve, vibreurs sucre d'orge, décor goofy, panneaux nuage, lucioles
+    feerie: {
+      out: [46, 80, 102], asphalt: [58, 42, 92], runoff: 'moss', barrier: 'marshmallow', gravel: [250, 226, 238],
+      sparkle: true, sugar: true, kerb: [[255, 118, 180], [255, 246, 250]], kerbDiag: true,
+      boards: 'cloud',
+    },
+  };
+  // calques de composition du décor (partagés : la finition d'une tuile est synchrone)
+  let DECO_CV = null, MASK_CV = null;
+  function decoCanvases() {
+    if (!DECO_CV) {
+      DECO_CV = document.createElement('canvas'); DECO_CV.width = DECO_CV.height = TSZ;
+      MASK_CV = document.createElement('canvas'); MASK_CV.width = MASK_CV.height = TSZ;
+    }
+    return [DECO_CV, MASK_CV];
+  }
+  const SUGAR = [[255, 140, 186], [140, 196, 255], [255, 226, 110], [160, 236, 186], [200, 160, 255]];
 
   const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
@@ -190,11 +220,30 @@
     ctx.lineTo(fa - 1.0, 0.72); ctx.lineTo(front - 0.3, 0.12); ctx.closePath();
   }
 
+  // ------------------------------------------------------------------ panneaux nuage (thème féerie)
+  // contour de nuage autour d'un rectangle w×h centré (en px), grossi de `grow`, décalé de (ox, oy)
+  function cloudPath(c, w, h, grow, ox, oy) {
+    c.beginPath();
+    c.rect(-w / 2 + ox - grow, -h / 2 + oy - grow, w + 2 * grow, h + 2 * grow);
+    const r = h * 0.32 + grow;
+    for (let k = 0; k < 3; k++) {
+      const x = ox - w / 2 + w * (k + 0.5) / 3;
+      c.moveTo(x + r, oy - h / 2); c.arc(x, oy - h / 2, r, 0, Math.PI * 2);
+      c.moveTo(x + r, oy + h / 2); c.arc(x, oy + h / 2, r, 0, Math.PI * 2);
+    }
+    const rs = h * 0.42 + grow;
+    c.moveTo(ox - w / 2 + rs, oy); c.arc(ox - w / 2, oy, rs, 0, Math.PI * 2);
+    c.moveTo(ox + w / 2 + rs, oy); c.arc(ox + w / 2, oy, rs, 0, Math.PI * 2);
+  }
+
+
   // ------------------------------------------------------------------ Renderer
   class Renderer {
     constructor(track) {
       this.track = track;
       this.geo = track.geo;
+      this.theme = THEMES[track.theme] || THEMES[track.id] || THEMES.vallee;
+      this.outCss = 'rgb(' + this.theme.out.join(',') + ')';
       const b = track.bounds;
       this.OX = Math.floor(b.minX / TS) * TS;
       this.OY = Math.floor(b.minY / TS) * TS;
@@ -229,8 +278,27 @@
       this._mini = null;
       this.sparks = [];
       this._lastT = null;
-    }
 
+      // décor (src/world/scenery.js, facultatif) : domaine des tuiles élargi au-delà des murs
+      this.scene = null;
+      if (TDR.Scenery) {
+        this.OX -= MARGIN; this.OY -= MARGIN; this.NTX += 2 * MARGIN / TS; this.NTY += 2 * MARGIN / TS;
+        const t0 = performance.now();
+        try {
+          this.scene = TDR.Scenery.build(track, track.theme || track.id, { x0: this.OX, y0: this.OY, x1: this.OX + this.NTX * TS, y1: this.OY + this.NTY * TS, ts: TS });
+        } catch (e) { console.error('[MONDE] décor', e); this.scene = null; }
+        this.stats.sceneMs = performance.now() - t0;
+        this.decoStats = this.scene ? this.scene.stats : null;
+      }
+      this.groundFn = this.scene && this.scene.ground;
+      // marquages de rue (urbain) : passages piétons à la sortie des virages
+      if (this.theme.streetMarks) {
+        const g = this.geo, ZB = this.zebra = new Uint8Array(g.N);
+        (track.corners || []).forEach((c) => {
+          for (let s = c.b + 10; s < c.b + 14.5; s += g.ds * 0.5) ZB[Math.min(g.N - 1, Math.floor((((s % L) + L) % L) / g.ds))] = 1;
+        });
+      }
+    }
     // ---------------------------------------------------------------- panneaux de freinage
     // Estimation grossière du profil de vitesse (adhérence latérale ~3,5 g, 330 km/h max,
     // freinage ~3,5 g, accélération ~0,9 g) pour repérer les virages qui imposent un vrai freinage.
@@ -256,7 +324,7 @@
       const corners = tr.corners || [];
       const v = this._speedProfile();
       const idx = (s) => Math.min(g.N - 1, Math.floor((((s % L) + L) % L) / g.ds));
-      const REQUIRED = ['T1', 'T6', 'T8', 'T9', 'T12'];
+      const REQUIRED = tr.brakeCorners || [];
       const DISTS = [300, 200, 150, 100, 50];
       const inCorner = (s) => corners.some((c) => {
         let x = s; if (x < c.a - L / 2) x += L; else if (x > c.b + L / 2) x -= L;
@@ -280,7 +348,10 @@
           if (d > approach - 5 || inCorner(s)) return; // jamais avant la sortie du virage précédent
           const i = idx(s);
           for (const side of [-1, 1]) {
-            this.brakeBoards.push({ s, d, side, ke: g.KE[side < 0 ? 0 : 1][i], corner: c.name });
+            const sd = side < 0 ? 0 : 1;
+            // dégagement étroit (urbain) : un seul panneau, à l'extérieur du virage qui arrive
+            if (g.RE[sd][i] - g.KE[sd][i] < 8 && side === (c.angle > 0 ? 1 : -1)) continue;
+            this.brakeBoards.push({ s, d, side, ke: g.KE[sd][i], re: g.RE[sd][i], corner: c.name });
           }
           if (d === 100) this.brakeBoards.push({ s, d, side: 0, line: true, hw: g.HW[i] });
         });
@@ -291,6 +362,18 @@
         b.x = p.x; b.y = p.y; b.h = p.heading;
         b.nx = -Math.sin(p.heading); b.ny = Math.cos(p.heading);
       }
+      // pas de panneaux qui se chevauchent entre deux portions voisines du circuit (urbain)
+      const kept = [];
+      for (const b of this.brakeBoards) {
+        if (!b.line) {
+          const narrow = b.re - b.ke < 8;
+          const lat = b.side * (narrow ? b.re + g.BARRIER + 3.5 : b.ke + 3.8);
+          b.cx = b.x + b.nx * lat; b.cy = b.y + b.ny * lat;
+          if (kept.some((o) => !o.line && o.corner !== b.corner && Math.hypot(o.cx - b.cx, o.cy - b.cy) < 14)) continue;
+        }
+        kept.push(b);
+      }
+      this.brakeBoards = kept;
     }
 
     // Dessin dans le calque dynamique (contexte en coordonnées monde) : taille mini à l'écran,
@@ -300,6 +383,7 @@
       const wPx = Math.max(4 * z, 38), hPx = Math.max(2.5 * z, 24); // taille écran (px CSS)
       const wM = wPx / z, hM = hPx / z;                              // taille monde (m)
       const fontPx = Math.round(hPx * 0.72);
+      const cloud = this.theme.boards === 'cloud';
       ctx.save();
       for (const b of this.brakeBoards) {
         const dx = b.x - cam.x, dy = b.y - cam.y;
@@ -317,8 +401,11 @@
           ctx.restore();
           continue;
         }
-        // centre : bord intérieur du panneau 0,8 m après le vibreur (ou le bord de piste)
-        const lat = b.side * (b.ke + 0.8 + wM / 2);
+        // centre : bord intérieur du panneau 0,8 m après le vibreur (ou le bord de piste) ;
+        // si le dégagement est trop étroit (circuit urbain), panneau fixé derrière le mur
+        const narrow = b.re - b.ke < wM + 1.6;
+        const half = wM / 2 + (cloud ? (hPx * 0.42 + Math.max(2, hPx * 0.09)) / z : 0); // demi-largeur hors tout
+        const lat = b.side * (narrow ? b.re + this.geo.BARRIER + 0.3 + half : b.ke + 0.8 + half);
         const cx = b.x + b.nx * lat, cy = b.y + b.ny * lat;
         ctx.save();
         ctx.translate(cx, cy);
@@ -327,15 +414,23 @@
         // ombre portée (soleil fixe dans le monde : décalage tourné dans le repère local)
         const ang = -(b.h + Math.PI / 2), sox = 0.35 * z + 2, soy = 0.45 * z + 2;
         const ox = sox * Math.cos(ang) - soy * Math.sin(ang), oy = sox * Math.sin(ang) + soy * Math.cos(ang);
-        ctx.fillStyle = 'rgba(0,0,0,0.38)';
-        ctx.fillRect(-wPx / 2 + ox, -hPx / 2 + oy, wPx, hPx);
-        // panneau
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(-wPx / 2, -hPx / 2, wPx, hPx);
-        ctx.lineWidth = Math.max(2, hPx * 0.09);
-        ctx.strokeStyle = '#111111';
-        ctx.strokeRect(-wPx / 2 + ctx.lineWidth / 2, -hPx / 2 + ctx.lineWidth / 2, wPx - ctx.lineWidth, hPx - ctx.lineWidth);
-        ctx.fillStyle = '#111111';
+        if (cloud) { // panneau nuage : même taille utile, contour épais, chiffres violet nuit
+          const lw = Math.max(2, hPx * 0.09);
+          ctx.fillStyle = 'rgba(20,10,50,0.35)'; cloudPath(ctx, wPx, hPx, 0, ox, oy); ctx.fill();
+          ctx.fillStyle = '#3a1d6e'; cloudPath(ctx, wPx, hPx, lw, 0, 0); ctx.fill();
+          ctx.fillStyle = '#ffffff'; cloudPath(ctx, wPx, hPx, 0, 0, 0); ctx.fill();
+          ctx.fillStyle = '#3a1d6e';
+        } else {
+          ctx.fillStyle = 'rgba(0,0,0,0.38)';
+          ctx.fillRect(-wPx / 2 + ox, -hPx / 2 + oy, wPx, hPx);
+          // panneau
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(-wPx / 2, -hPx / 2, wPx, hPx);
+          ctx.lineWidth = Math.max(2, hPx * 0.09);
+          ctx.strokeStyle = '#111111';
+          ctx.strokeRect(-wPx / 2 + ctx.lineWidth / 2, -hPx / 2 + ctx.lineWidth / 2, wPx - ctx.lineWidth, hPx - ctx.lineWidth);
+          ctx.fillStyle = '#111111';
+        }
         ctx.font = '900 ' + fontPx + 'px "Arial Black", "Segoe UI", Arial, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -415,6 +510,13 @@
       ctx.restore();
     }
 
+    // Libère explicitement les ressources (facultatif : sans référence, tout est ramassé par le GC ;
+    // aucun état n'est partagé entre instances hormis TDR.worldFx).
+    dispose() {
+      this.tiles.clear(); this.emptyTiles.clear(); this._job = null; this._mini = null;
+      this.sparks.length = 0; this.skPending.length = 0; this.skCount = 0;
+    }
+
     clearSkids() {
       this.skCount = 0; this.skHead = 0; this.skPending.length = 0;
       this.tiles.clear(); // régénérées à la demande, sans traces
@@ -460,15 +562,20 @@
 
     // ---------------------------------------------------------------- tuiles
     _isEmpty(tx, ty) {
+      if (this.scene) return false; // sol + décor partout dans le domaine
+      return !this._hasTrack(tx, ty);
+    }
+
+    _hasTrack(tx, ty) {
       const g = this.geo;
       const x0 = this.OX + tx * TS, y0 = this.OY + ty * TS;
       const c0 = Math.max(0, Math.floor((x0 - g.GX0) / g.CELL)), c1 = Math.min(g.GW - 1, Math.floor((x0 + TS - g.GX0) / g.CELL));
       const r0 = Math.max(0, Math.floor((y0 - g.GY0) / g.CELL)), r1 = Math.min(g.GH - 1, Math.floor((y0 + TS - g.GY0) / g.CELL));
       for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
         const ci = r * g.GW + c;
-        if (g.cellStart[ci + 1] > g.cellStart[ci]) return false;
+        if (g.cellStart[ci + 1] > g.cellStart[ci]) return true;
       }
-      return true;
+      return false;
     }
 
     _getTile(tx, ty, create) {
@@ -507,10 +614,24 @@
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = TSZ;
       const c2 = canvas.getContext('2d');
+      const deco = !!(this.scene && this.scene.hasTile(tx * 4096 + ty));
+      // masque de la zone de piste seulement si la tuile contient de la piste (sinon décor dessiné directement)
+      const masked = deco && this._hasTrack(tx, ty);
       return {
-        tx, ty, canvas, c2, img: c2.createImageData(TSZ, TSZ), row: 0, ms: 0,
+        tx, ty, canvas, c2, img: c2.createImageData(TSZ, TSZ), row: 0, ms: 0, deco,
+        mask: masked ? c2.createImageData(TSZ, TSZ) : null, cg: null,
         wx0: this.OX + tx * TS - PAD * PX, wy0: this.OY + ty * TS - PAD * PX,
       };
+    }
+
+    // sol hors piste : grille grossière (2 m) de couleurs, interpolée par ligne dans _runTile
+    _groundGrid(job) {
+      const G = new Float32Array(NCG * NCG * 3), f = this.groundFn, o = [0, 0, 0], OUT = this.theme.out;
+      for (let k = 0; k < NCG; k++) for (let m = 0; m < NCG; m++) {
+        if (f) f(job.wx0 + m * CG * PX, job.wy0 + k * CG * PX, o); else { o[0] = OUT[0]; o[1] = OUT[1]; o[2] = OUT[2]; }
+        const i = (k * NCG + m) * 3; G[i] = o[0]; G[i + 1] = o[1]; G[i + 2] = o[2];
+      }
+      return G;
     }
 
     // calcule des lignes de pixels jusqu'à la fin de la tuile ou jusqu'à `deadline` (performance.now)
@@ -524,8 +645,18 @@
       const cellIndex = g.cellIndex, nearestInCell = g.nearestInCell;
       const slots = this.slots, nSlots = slots.length;
       const halfL = L / 2;
+      const TH = this.theme, ASP = TH.asphalt, GRV = TH.gravel;
+      const RUN = TH.runoff === 'sidewalk' ? 1 : TH.runoff === 'sand' ? 2 : TH.runoff === 'moss' ? 3 : 0;
+      const CONCRETE = TH.barrier === 'concrete', MALLOW = TH.barrier === 'marshmallow';
+      const SPARKLE = !!TH.sparkle, SUG = !!TH.sugar, KDIAG = !!TH.kerbDiag;
+      const KC0 = TH.kerb ? TH.kerb[0] : [206, 34, 36], KC1 = TH.kerb ? TH.kerb[1] : [240, 240, 240];
+      const TECPRO = !!TH.tecpro, KAPPA = g.KAPPA, ZB = this.zebra, DRIFT = !!TH.drift;
 
       const D = job.img.data, wx0 = job.wx0, wy0 = job.wy0;
+      const M = job.mask ? job.mask.data : null;
+      if (!job.cg) job.cg = this._groundGrid(job);
+      const G = job.cg, GR = job.gr || (job.gr = new Float32Array(NCG * 3));
+      const ix0 = Math.round(wx0 * PPM);
 
       const lerpArr = (A, i, j, t) => A[i] + (A[j] - A[i]) * t;
       const lerpCum = (A, i, j, t) => (j === 0 ? A[i] + (A[i] - A[i - 1]) * t : A[i] + (A[j] - A[i]) * t);
@@ -536,9 +667,16 @@
         let o = py * TSZ * 4;
         const wy = wy0 + (py + 0.5) * PX;
         const iy = Math.floor(wy * PPM);
+        { // ligne de sol interpolée en y
+          const ky = (py + 0.5) / CG, k0 = Math.floor(ky), fy = ky - k0, A = k0 * NCG * 3, B2 = A + NCG * 3;
+          for (let m = 0; m < NCG * 3; m++) GR[m] = G[A + m] + (G[B2 + m] - G[A + m]) * fy;
+        }
+        const ihy = Math.imul(iy, 0x165667b1);
         for (let px = 0; px < TSZ; px++, o += 4) {
           const wx = wx0 + (px + 0.5) * PX;
-          let r = OUT[0], gg = OUT[1], b = OUT[2];
+          const kx = CGX[px] * 3, fx = CGF[px];
+          const gn = ((Math.imul((ix0 + px) ^ ihy, 0x27d4eb2d) >>> 28) - 7.5) * 0.7; // grain fin
+          let r = GR[kx] + (GR[kx + 3] - GR[kx]) * fx + gn, gg = GR[kx + 1] + (GR[kx + 4] - GR[kx + 1]) * fx + gn, b = GR[kx + 2] + (GR[kx + 5] - GR[kx + 2]) * fx + gn;
           const ci = cellIndex(wx, wy);
           if (ci >= 0 && nearestInCell(ci, wx, wy)) {
             const i = q.i, t = q.t, lat = q.lat;
@@ -547,8 +685,9 @@
             const re = left ? lerpArr(RE0, i, j, t) : lerpArr(RE1, i, j, t);
             const bEnd = re + BARRIER;
             if (d < bEnd + 1.0) {
-              const ix = Math.floor(wx * PPM);
+              const ix = ix0 + px;
               const n1 = hash2(ix, iy) - 0.5;
+              if (M) { const ma = (bEnd + 0.25 - d) * PPM + 0.5; M[o + 3] = ma >= 1 ? 255 : ma > 0 ? ma * 255 : 0; } // masque du décor
               // ombre portée de la barrière
               let a = (bEnd + 0.8 - d) * PPM + 0.5;
               if (a > 0) { if (a > 1) a = 1; const f = 1 - 0.4 * a; r *= f; gg *= f; b *= f; }
@@ -558,7 +697,23 @@
                 if (a > 1) a = 1;
                 const rt = left ? RT0[i] : RT1[i];
                 let br, bg, bb;
-                if (rt) { // mur de pneus / protections rouge et blanc
+                if (MALLOW) { // barrière de guimauves (coussins roses et blancs, bombés)
+                  const sb = left ? lerpCum(SB0, i, j, t) : lerpCum(SB1, i, j, t);
+                  const u = clamp((d - re) / BARRIER, 0, 1), w = (sb % 1.6) / 1.6;
+                  const sh = 0.72 + 0.28 * Math.sin(Math.PI * u) * Math.sin(Math.PI * w);
+                  if ((Math.floor(sb / 1.6) & 1) === 0) { br = 255 * sh; bg = 178 * sh; bb = 210 * sh; } else { br = 255 * sh; bg = 246 * sh; bb = 236 * sh; }
+                } else if (CONCRETE) { // mur béton (blocs de 4 m, arête claire côté piste)
+                  const sb = left ? lerpCum(SB0, i, j, t) : lerpCum(SB1, i, j, t);
+                  const u = (d - re) / BARRIER, joint = (sb % 4) < 0.12;
+                  const kp = KAPPA[i];
+                  if (TECPRO && ((left && kp > 0.012) || (!left && kp < -0.012))) { // TecPro devant le mur, à l'extérieur des virages
+                    const blk = (sb % 3) < 0.1, blue = (Math.floor(sb / 1.5) & 1) === 0, top = u < 0.35 ? 1.12 : 1;
+                    if (blk) { br = 40; bg = 42; bb = 48; } else if (blue) { br = 48 * top; bg = 86 * top; bb = 160 * top; } else { br = 200 * top; bg = 206 * top; bb = 214 * top; }
+                  } else {
+                    const v = joint ? 120 : u < 0.3 ? 214 : 182 + n1 * 10;
+                    br = v; bg = v; bb = v - 4;
+                  }
+                } else if (rt) { // mur de pneus / protections rouge et blanc
                   const sb = left ? lerpCum(SB0, i, j, t) : lerpCum(SB1, i, j, t);
                   if ((Math.floor(sb / 2) & 1) === 0) { br = 196; bg = 36; bb = 38; } else { br = 236; bg = 236; bb = 236; }
                 } else { // rail
@@ -574,15 +729,36 @@
                 const s = S[i] + t * SL[i];
                 const ke = left ? lerpArr(KE0, i, j, t) : lerpArr(KE1, i, j, t);
                 const ln = vnoise(wx * 0.12, wy * 0.12) - 0.5;
-                const mow = ((Math.floor(s / 12) + Math.floor(d / 6)) & 1) ? 5 : -5;
-                let cr = 64 + mow + n1 * 8 + ln * 14, cg = 118 + mow * 1.5 + n1 * 10 + ln * 18, cb = 48 + mow * 0.5 + n1 * 6 + ln * 6;
+                let cr, cg, cb;
+                if (RUN === 1) { // trottoir béton : dalles de 2,5 m, bordure sombre côté piste
+                  const ss = left ? lerpCum(SB0, i, j, t) : lerpCum(SB1, i, j, t);
+                  const joint = (ss % 2.5) < 0.1 || ((d - ke) % 2.5) < 0.08;
+                  const v = (d - ke < 0.3 ? 112 : joint ? 118 : 146) + n1 * 10 + ln * 12;
+                  cr = v; cg = v; cb = v + 3;
+                } else if (RUN === 2) { // sable et broussailles sèches
+                  cr = 188 + n1 * 12 + ln * 30; cg = 160 + n1 * 10 + ln * 26; cb = 108 + n1 * 8 + ln * 14;
+                  if (ln > 0.22 && hash2(ix * 3 + 11, iy * 5 + 7) > 0.6) { cr -= 58; cg -= 44; cb -= 40; } // touffes
+                } else if (RUN === 3) { // mousse pastel menthe, taches lavande, petites fleurs
+                  cr = 146 + n1 * 10 + ln * 16; cg = 214 + n1 * 8 + ln * 10; cb = 178 + n1 * 8 + ln * 8;
+                  if (ln > 0.1) { const f = clamp((ln - 0.1) * 6, 0, 1); cr += (196 - cr) * f; cg += (178 - cg) * f; cb += (234 - cb) * f; }
+                  if (n1 > 0.4965) { cr = 255; cg = 250; cb = 200; } else if (n1 < -0.4965) { cr = 255; cg = 170; cb = 214; }
+                } else { // herbe tondue
+                  const mow = ((Math.floor(s / 12) + Math.floor(d / 6)) & 1) ? 5 : -5;
+                  cr = 64 + mow + n1 * 8 + ln * 14; cg = 118 + mow * 1.5 + n1 * 10 + ln * 18; cb = 48 + mow * 0.5 + n1 * 6 + ln * 6;
+                }
                 if (left ? RT0[i] : RT1[i]) {
                   let ag = (d - ke - VERGE) * PPM + 0.5;
                   if (ag > 0) {
                     if (ag > 1) ag = 1;
                     const h2 = hash2(ix * 7 + 3, iy * 13 + 1);
-                    const sp = n1 * 34 + (h2 > 0.94 ? -46 : h2 < 0.04 ? 22 : 0) + ln * 14;
-                    cr += (198 + sp - cr) * ag; cg += (178 + sp * 0.95 - cg) * ag; cb += (136 + sp * 0.85 - cb) * ag;
+                    if (SUG) { // billes de sucre : fond pâle + grains colorés
+                      let gr = GRV[0] + n1 * 10 + ln * 16, gg2 = GRV[1] + n1 * 10 + ln * 16, gb = GRV[2] + n1 * 8 + ln * 10;
+                      if (h2 > 0.9) { const c = SUGAR[Math.floor(hash2(ix + 91, iy * 3) * 5)]; gr = c[0]; gg2 = c[1]; gb = c[2]; }
+                      cr += (gr - cr) * ag; cg += (gg2 - cg) * ag; cb += (gb - cb) * ag;
+                    } else {
+                      const sp = n1 * 34 + (h2 > 0.94 ? -46 : h2 < 0.04 ? 22 : 0) + ln * 14;
+                      cr += (GRV[0] + sp - cr) * ag; cg += (GRV[1] + sp * 0.95 - cg) * ag; cb += (GRV[2] + sp * 0.85 - cb) * ag;
+                    }
                   }
                 }
                 r += (cr - r) * a; gg += (cg - gg) * a; b += (cb - b) * a;
@@ -596,7 +772,9 @@
                   const u = clamp((d - hw) / (ke - hw), 0, 1);
                   const f = 1 - 0.2 * u + n1 * 0.06;
                   let kr, kg, kb;
-                  if ((Math.floor(se / 1.6) & 1) === 0) { kr = 206 * f; kg = 34 * f; kb = 36 * f; } else { kr = 240 * f; kg = 240 * f; kb = 240 * f; }
+                  const kk = KDIAG ? Math.floor((se + (d - hw) * 0.9) / 1.2) : Math.floor(se / 1.6);
+                  const kc = (kk & 1) === 0 ? KC0 : KC1;
+                  kr = kc[0] * f; kg = kc[1] * f; kb = kc[2] * f;
                   r += (kr - r) * a; gg += (kg - gg) * a; b += (kb - b) * a;
                 }
                 // asphalte
@@ -604,7 +782,18 @@
                 if (a > 0) {
                   if (a > 1) a = 1;
                   const an = n1 * 9 + (vnoise(wx * 0.07 + 40, wy * 0.07) - 0.5) * 10;
-                  let ar = 68 + an, ag2 = 70 + an, ab = 75 + an;
+                  let ar = ASP[0] + an, ag2 = ASP[1] + an, ab = ASP[2] + an;
+                  if (SPARKLE) { // paillettes
+                    if (n1 > 0.494) { ar = 236; ag2 = 222; ab = 255; } else if (n1 < -0.488) { ar += 50; ag2 += 34; ab += 70; }
+                  }
+                  if (DRIFT && d > hw - 1.6) { // sable soufflé sur le bord (visuel seulement)
+                    const f = (d - hw + 1.6) / 1.6 * clamp((ln + 0.02) * 4, 0, 1) * 0.3 * (0.75 + n1 * 0.5);
+                    if (f > 0) { ar += (196 - ar) * f; ag2 += (168 - ag2) * f; ab += (120 - ab) * f; }
+                  }
+                  if (ZB) { // marquages de rue : axe pointillé, passages piétons en sortie de virage
+                    if (ZB[i] && d < hw - 0.9 && ((lat + 100) % 1.2) < 0.6) { ar += (210 - ar) * 0.3; ag2 += (210 - ag2) * 0.3; ab += (205 - ab) * 0.3; }
+                    else if (d < 0.08 && (s % 7) < 3 && (s < L - 110 && s > 5)) { ar += (205 - ar) * 0.35; ag2 += (200 - ag2) * 0.35; ab += (170 - ab) * 0.35; }
+                  }
                   // ligne blanche de bord
                   const lc = clamp((hw - 0.15 - d) * PPM + 0.5, 0, 1) - clamp((hw - 0.55 - d) * PPM + 0.5, 0, 1);
                   if (lc > 0) { ar += (236 - ar) * lc; ag2 += (236 - ag2) * lc; ab += (236 - ab) * lc; }
@@ -643,6 +832,31 @@
       job.img = null;
 
       const tile = { canvas, ctx: c2, tx, ty, wx0, wy0, used: 0 };
+      if (job.mask) { // décor : dessiné à part, masqué par la zone de piste, puis composé sur la tuile
+        const td = performance.now();
+        const [dcv, mcv] = decoCanvases(), dc = dcv.getContext('2d');
+        dc.setTransform(1, 0, 0, 1, 0, 0); dc.globalCompositeOperation = 'source-over'; dc.globalAlpha = 1;
+        dc.clearRect(0, 0, TSZ, TSZ);
+        dc.lineCap = 'butt'; dc.lineJoin = 'miter'; dc.setLineDash([]);
+        dc.setTransform(PPM, 0, 0, PPM, -wx0 * PPM, -wy0 * PPM);
+        this.scene.drawTile(dc, tx * 4096 + ty);
+        dc.setTransform(1, 0, 0, 1, 0, 0);
+        const tc = performance.now();
+        mcv.getContext('2d').putImageData(job.mask, 0, 0);
+        dc.globalCompositeOperation = 'destination-out'; dc.drawImage(mcv, 0, 0); dc.globalCompositeOperation = 'source-over';
+        c2.drawImage(dcv, 0, 0);
+        job.mask = null;
+        const dms = performance.now() - td;
+        this.stats.decoMs = (this.stats.decoMs || 0) + dms; this.stats.decoMax = Math.max(this.stats.decoMax || 0, dms);
+        this.stats.compMs = (this.stats.compMs || 0) + performance.now() - tc;
+      } else if (job.deco) { // loin de la piste : directement sur la tuile
+        const td = performance.now();
+        c2.save(); c2.setTransform(PPM, 0, 0, PPM, -wx0 * PPM, -wy0 * PPM);
+        this.scene.drawTile(c2, tx * 4096 + ty);
+        c2.restore();
+        const dms = performance.now() - td;
+        this.stats.decoMs = (this.stats.decoMs || 0) + dms; this.stats.decoMax = Math.max(this.stats.decoMax || 0, dms);
+      }
       this._drawBoards(tile);
       // réapplique les traces de pneus mémorisées
       const s = this.sk, x0 = wx0, y0 = wy0, x1 = wx0 + TSZ * PX, y1 = wy0 + TSZ * PX;
@@ -655,7 +869,7 @@
       c2.globalAlpha = 1;
 
       const ms = performance.now() - t0 + job.ms;
-      this.stats.genCount++; this.stats.genMsTotal += ms; this.stats.lastGenMs = ms;
+      this.stats.genCount++; this.stats.genMsTotal += ms; this.stats.lastGenMs = ms; this.stats.genMax = Math.max(this.stats.genMax || 0, ms);
       return tile;
     }
 
@@ -665,8 +879,9 @@
       for (const bd of this.boards) {
         const p0 = tr.poseAt(bd.s, 0);
         const i = Math.min(g.N - 1, Math.floor((((bd.s % g.L) + g.L) % g.L) / g.ds));
-        const ke = g.KE[bd.side < 0 ? 0 : 1][i];
-        const p = tr.poseAt(bd.s, bd.side * (ke + 3.2));
+        const ke = g.KE[bd.side < 0 ? 0 : 1][i], re = g.RE[bd.side < 0 ? 0 : 1][i];
+        const lat = re - ke < 5 ? re + g.BARRIER + 1.0 : ke + 3.2; // derrière le mur si dégagement étroit
+        const p = tr.poseAt(bd.s, bd.side * lat);
         if (p.x < x0 - 5 || p.x > x1 + 5 || p.y < y0 - 5 || p.y > y1 + 5) continue;
         c.save();
         c.translate((p.x - x0) * PPM, (p.y - y0) * PPM);
@@ -687,7 +902,7 @@
       const W = ctx.canvas.logicalWidth || ctx.canvas.width, H = ctx.canvas.logicalHeight || ctx.canvas.height;
       this._frame++;
       ctx.save();
-      ctx.fillStyle = OUT_CSS;
+      ctx.fillStyle = this.outCss;
       ctx.fillRect(0, 0, W, H);
 
       ctx.translate(W / 2, H / 2);
@@ -724,6 +939,8 @@
 
       if (ghost && typeof ghost.x === 'number') this.drawCar(ctx, ghost, { ghost: true });
       if (car) this.drawCar(ctx, car, {});
+      // calque dynamique du décor (lucioles, passerelles au-dessus des voitures)
+      if (this.scene) { const td = performance.now(); this.scene.drawDynamic(ctx, cam, rad); this.stats.dynMs = performance.now() - td; }
       const now = performance.now();
       const fdt = this._lastT == null ? 0 : Math.min(0.1, (now - this._lastT) / 1000);
       this._lastT = now;

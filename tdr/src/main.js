@@ -16,23 +16,41 @@
   window.addEventListener('resize', resize);
   resize();
 
-  const track = TDR.createTrack();
+  const TRACK_KEY = 'tdr.trackId';
   const car = new TDR.Car();
-  car.reset(track.startPose);
   const input = new TDR.Input();
-  const race = new TDR.Race(track);
   const camera = new TDR.Camera();
-  const renderer = new TDR.Renderer(track);
-  if (camera.snap) camera.snap(car);
-  if (input.setCar) input.setCar(car);
-  if (input.setRace) input.setRace(race);
-
-  // exposé pour debug console
-  TDR.game = { track, car, input, race, camera, renderer };
+  let track, race, renderer;
 
   const h = 1 / TDR.CONFIG.physicsHz;
   let acc = 0;
   let last = performance.now();
+
+  // exposé pour debug console + pour le menu (TDR.game.loadTrack)
+  TDR.game = { car, input, camera, loadTrack };
+
+  function savedTrackId() {
+    try { return window.localStorage.getItem(TRACK_KEY); } catch (e) { return null; }
+  }
+
+  // (Re)construit circuit + course + rendu. id inconnu/absent → circuit par défaut.
+  function loadTrack(id) {
+    const list = TDR.TRACKS || [];
+    if (!list.some((t) => t.id === id)) id = list.length ? list[0].id : undefined;
+    if (renderer && renderer.dispose) renderer.dispose();
+    track = TDR.createTrack(id);
+    race = new TDR.Race(track);
+    renderer = new TDR.Renderer(track);
+    car.reset(track.startPose);
+    if (camera.snap) camera.snap(car);
+    if (input.setCar) input.setCar(car);
+    if (input.setRace) input.setRace(race);
+    try { if (track.id) window.localStorage.setItem(TRACK_KEY, track.id); } catch (e) { /* */ }
+    TDR.game.track = track; TDR.game.race = race; TDR.game.renderer = renderer;
+    acc = 0;
+    return track;
+  }
+  loadTrack(savedTrackId());
 
   function frame(now) {
     const dt = Math.min((now - last) / 1000, TDR.CONFIG.maxFrameDt);

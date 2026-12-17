@@ -2,7 +2,7 @@
   'use strict';
   // Agent MONDE — circuit. Contrat : CONTRACTS.md §2.
   //
-  // Tracé original « Circuit de la Vallée » (~5 km, 12 virages, sens horaire).
+  // Moteur générique : les tracés sont décrits dans tracks.js (TDR.TRACK_DEFS / TDR.TRACKS).
   // Ligne centrale : tracé « tortue » (droites + arcs) → points de contrôle tous les ≤ 6 m
   // → spline Catmull-Rom centripète fermée → rééchantillonnage uniforme (~2 m).
   // Requêtes : grille spatiale (cellules 8 m) contenant, pour chaque cellule, uniquement les
@@ -17,50 +17,35 @@
     grass: { type: 'grass', mu: 0.5, rollingRes: 0.06, bump: 0.3 },
     gravel: { type: 'gravel', mu: 0.35, rollingRes: 0.25, bump: 0.7 },
     wall: { type: 'wall', mu: 0.6, rollingRes: 0.02, bump: 0 },
+    // dégagements « habillés » (le type reste dans l'énumération du contrat)
+    sidewalk: { type: 'grass', mu: 0.7, rollingRes: 0.03, bump: 0.35 }, // trottoir béton (urbain)
+    sand: { type: 'grass', mu: 0.5, rollingRes: 0.06, bump: 0.3 },      // sable/broussailles (désert)
   };
   TDR.SURFACES = SURF;
 
   const DEG = Math.PI / 180;
   const DS = 2;                 // pas d'échantillonnage visé (m)
-  const DEFAULT_W = 14;         // largeur de piste (m)
-  const DEFAULT_RUNOFF = 18;    // dégagement herbe par défaut (m)
-  const DEFAULT_KERB = 1.5;     // largeur de vibreur (m)
-  const GRAVEL_RUNOFF = 32;     // dégagement extérieur des virages (m)
-  const VERGE = 1.5;            // bande d'herbe entre vibreur et gravier (m)
-  const BARRIER = 1.0;          // épaisseur visuelle de la barrière (m)
   const CELL = 4;               // taille de cellule de la grille (m)
+  // paramètres par défaut d'un circuit (surchargés par la définition dans tracks.js)
+  const DEFAULTS = {
+    width: 14,          // largeur de piste (m)
+    runoff: 18,         // dégagement par défaut (m)
+    kerb: 1.5,          // largeur de vibreur (m)
+    gravelRunoff: 32,   // dégagement gravier à l'extérieur des virages (m)
+    grassRunoff: 24,    // dégagement herbe à l'extérieur des virages (m)
+    cornerOut: 'gravel',// type de dégagement extérieur par défaut : 'gravel' | 'grass' | 'none'
+    verge: 1.5,         // bande d'herbe entre vibreur et gravier (m)
+    barrier: 1.0,       // épaisseur visuelle de la barrière (m)
+    runoffSurface: 'grass', // surface physique des dégagements non gravier : 'grass' | 'sidewalk' | 'sand'
+    kerbLead: 6, kerbTrail: 10,   // vibreurs : avant l'entrée / après la sortie du virage (m)
+    outLead: 25, outTrail: 70,    // dégagement extérieur : avant / après (m)
+    gridLateral: 3.4,   // décalage latéral des places de grille (m)
+    theme: 'vallee',
+    brakeCorners: [],
+  };
 
   // ------------------------------------------------------------------ tracé
-  // S = droite (m) ; C = virage {r rayon m, a angle ° (+ = droite)} ; M = marqueur.
-  // adj : droites dont la longueur est ajustée automatiquement pour fermer la boucle.
-  const LAYOUT = [
-    { S: 430, w: 15 },                                               // ligne droite des stands (départ à s = 0)
-    { C: 'T1', r: 55, a: 95, w: 15, outW: 40, kerb: 1.6 },          // gros freinage, droite moyenne
-    { S: 130 },
-    { C: 'T2', r: 210, a: -32, out: 'grass' },                      // esses rapides
-    { C: 'T3', r: 170, a: 60 },
-    { C: 'T4', r: 180, a: -58 },
-    { C: 'T5', r: 230, a: 30 },
-    { S: 120 }, { M: 's1' }, { S: 120 },
-    { C: 'T6', r: 32, a: -55, w: 13, kerb: 2.4, out: 'grass', outW: 22 }, // chicane
-    { S: 10, w: 13 },
-    { C: 'T7', r: 32, a: 55, w: 13, kerb: 2.4, out: 'grass', outW: 22 },
-    { S: 220 },
-    { C: 'T8', r: 95, a: 85 },
-    { S: 420 }, { M: 's2' }, { S: 560 },                            // ligne droite opposée (~1 km)
-    { C: 'T9', r: 18, a: 165, w: 15, outW: 45, kerb: 1.6 },         // épingle
-    { S: 160 },
-    { C: 'T10', r: 110, a: -75 },
-    { S: 500, adj: 'B' },
-    { C: 'T11', r: 500, a: -20, kerb: 0, out: 'grass' },            // courbe rapide à fond
-    { S: 250 },
-    { C: 'T12', r: 170, a: 37, outW: 36 },                          // rayon décroissant
-    { C: 'T12', r: 105, a: 37, outW: 36 },
-    { C: 'T12', r: 60, a: 36, outW: 36 },
-    { S: 300, w: 15, adj: 'A' },
-  ];
-
-  function runTurtle(lens) {
+  function runTurtle(LAYOUT, lens) {
     let x = 0, y = 0, h = 0, ts = 0;
     const pts = [{ x, y, ts }];
     const ranges = [], marks = {}, adjH = {};
@@ -92,9 +77,10 @@
     return { pts, ranges, marks, adjH, x, y, h, total: ts };
   }
 
-  function buildCenterline() {
+  function buildCenterline(LAYOUT) {
     const lens = LAYOUT.map((e) => (e.S != null ? e.S : 0));
-    let r = runTurtle(lens);
+    let r = runTurtle(LAYOUT, lens);
+    if (Math.abs(r.h - 2 * Math.PI) > 1e-6) console.warn('[track] somme des angles ≠ 360° :', r.h / DEG);
     // fermeture : résout dA·a + dB·b = -erreur
     const A = r.adjH.A, B = r.adjH.B;
     const ax = Math.cos(A.h), ay = Math.sin(A.h), bx = Math.cos(B.h), by = Math.sin(B.h);
@@ -102,7 +88,7 @@
     const da = (-ex * by + bx * ey) / det, db = (-ax * ey + ex * ay) / det;
     lens[A.k] += da; lens[B.k] += db;
     const closure = { dA: da, dB: db, lenA: lens[A.k], lenB: lens[B.k] };
-    r = runTurtle(lens);
+    r = runTurtle(LAYOUT, lens);
     r.pts.pop(); // dernier point = premier
     r.closure = closure;
     return r;
@@ -176,9 +162,20 @@
   }
 
   // ------------------------------------------------------------------ construction
-  TDR.createTrack = function () {
+  TDR.createTrack = function (id) {
     const t0 = performance.now();
-    const turtle = buildCenterline();
+    const DEFS = TDR.TRACK_DEFS || {};
+    const list = TDR.TRACKS || [];
+    let def = DEFS[id];
+    if (!def) def = list.length ? DEFS[list[0].id] : DEFS[Object.keys(DEFS)[0]];
+    if (!def) throw new Error('[track] aucune définition de circuit (tracks.js doit être chargé avant track.js)');
+    const cfg = Object.assign({}, DEFAULTS, def);
+    const LAYOUT = def.layout;
+    const DEFAULT_W = cfg.width, DEFAULT_RUNOFF = cfg.runoff, DEFAULT_KERB = cfg.kerb;
+    const VERGE = cfg.verge, BARRIER = cfg.barrier;
+    const SURF_RUNOFF = SURF[cfg.runoffSurface] || SURF.grass;
+
+    const turtle = buildCenterline(LAYOUT);
     const cl = splineResample(turtle.pts, turtle.total);
     const N = cl.N, L = cl.L, ds = cl.ds;
     const X = cl.X, Y = cl.Y;
@@ -216,6 +213,7 @@
     const Wraw = new Float64Array(N), KW = [new Float64Array(N), new Float64Array(N)];
     const RW = [new Float64Array(N), new Float64Array(N)], RT = [new Uint8Array(N), new Uint8Array(N)];
     const cornerOf = new Int16Array(N).fill(-1);
+    const RWcap = [new Float64Array(N).fill(Infinity), new Float64Array(N).fill(Infinity)];
     for (let i = 0; i < N; i++) {
       const e = LAYOUT[elemAt[i]];
       Wraw[i] = e.w || DEFAULT_W;
@@ -225,18 +223,21 @@
       if (!e.C) return;
       const a = turtle.ranges[k].a * scaleTs, b = turtle.ranges[k].b * scaleTs;
       const outSide = e.a > 0 ? 0 : 1; // extérieur d'un virage à droite = côté gauche
-      const kw = e.kerb != null ? e.kerb : DEFAULT_KERB;
-      const gravel = (e.out || 'gravel') === 'gravel';
-      const ow = e.outW || (gravel ? GRAVEL_RUNOFF : 24);
+      const kw = e.kerb != null ? e.kerb : e.minor ? 0 : DEFAULT_KERB;
+      const outType = e.out || (e.minor ? 'none' : cfg.cornerOut);
+      const gravel = outType === 'gravel';
+      const ow = outType === 'none' ? 0 : (e.outW || (gravel ? cfg.gravelRunoff : cfg.grassRunoff));
       for (let i = 0; i < N; i++) {
         let s = S[i];
         // distance cyclique signée par rapport à l'intervalle [a, b]
         if (s < a - L / 2) s += L; else if (s > b + L / 2) s -= L;
-        if (s >= a - 6 && s <= b + 10 && kw > 0) {
+        if (s >= a - cfg.kerbLead && s <= b + cfg.kerbTrail && kw > 0) {
           KW[0][i] = Math.max(KW[0][i], kw); KW[1][i] = Math.max(KW[1][i], kw);
         }
         if (s >= a && s <= b) cornerOf[i] = k;
-        if (s >= a - 25 && s <= b + 70) {
+        // inW : dégagement intérieur plafonné (ex. décor/mur au cœur d'une épingle)
+        if (e.inW != null && s >= a && s <= b) RWcap[1 - outSide][i] = Math.min(RWcap[1 - outSide][i], e.inW);
+        if (ow > 0 && s >= a - cfg.outLead && s <= b + cfg.outTrail) {
           RW[outSide][i] = Math.max(RW[outSide][i], ow);
           if (gravel) RT[outSide][i] = 1;
         }
@@ -245,7 +246,12 @@
     const HW = boxSmooth(Wraw, N, 12).map((w) => w / 2);
     const KWs = [boxSmooth(KW[0], N, 1), boxSmooth(KW[1], N, 1)];
     for (let sd = 0; sd < 2; sd++) for (let i = 0; i < N; i++) if (KWs[sd][i] < 0.05) KWs[sd][i] = 0;
-    let RWs = [boxSmooth(RW[0], N, 8), boxSmooth(RW[1], N, 8)];
+    for (let sd = 0; sd < 2; sd++) for (let i = 0; i < N; i++) RW[sd][i] = Math.min(RW[sd][i], RWcap[sd][i]);
+    // avec plafonds intérieurs : min-filtre pour que le lissage ne les dépasse pas ; sinon lissage historique
+    const hasCaps = LAYOUT.some((e) => e.inW != null);
+    let RWs = hasCaps
+      ? [boxSmooth(minFilter(RW[0], N, 4), N, 4), boxSmooth(minFilter(RW[1], N, 4), N, 4)]
+      : [boxSmooth(RW[0], N, 8), boxSmooth(RW[1], N, 8)];
 
     // distances latérales des bords : KE = fin du vibreur, RE = fin du dégagement (mur)
     const KE = [new Float64Array(N), new Float64Array(N)], RE = [new Float64Array(N), new Float64Array(N)];
@@ -394,7 +400,7 @@
       const re = RE[sd][i] + (RE[sd][j] - RE[sd][i]) * t;
       if (d > re) return SURF.wall;
       if (RT[sd][t < 0.5 ? i : j] === 1 && d > ke + VERGE) return SURF.gravel;
-      return SURF.grass;
+      return SURF_RUNOFF;
     }
 
     function surfaceAt(x, y) {
@@ -444,13 +450,15 @@
     // grille de départ : emplacements derrière la ligne (s = 0), en quinconce
     const gridSlots = [];
     for (let k = 0; k < 10; k++) {
-      gridSlots.push({ s: L - 12 - 8 * k, lateral: k % 2 === 0 ? 3.4 : -3.4 });
+      const s = L - 12 - 8 * k, i = Math.min(N - 1, Math.floor(s / ds));
+      const lat = Math.min(cfg.gridLateral, HW[i] - 2.0);
+      gridSlots.push({ s, lateral: k % 2 === 0 ? lat : -lat });
     }
     const p0 = poseAt(gridSlots[0].s, gridSlots[0].lateral);
 
     const corners = [];
     LAYOUT.forEach((e, k) => {
-      if (!e.C) return;
+      if (!e.C || e.minor) return; // minor : simple ondulation, pas un « virage » (panneaux, stats)
       const a = turtle.ranges[k].a * scaleTs, b = turtle.ranges[k].b * scaleTs;
       const last = corners[corners.length - 1];
       if (last && last.name === e.C) { last.b = b; last.minRadius = Math.min(last.minRadius, e.r); last.angle += e.a; }
@@ -469,7 +477,8 @@
     }
 
     const track = {
-      name: 'Circuit de la Vallée',
+      id: def.id,
+      name: def.name,
       length: L,
       startPose: { x: p0.x, y: p0.y, heading: p0.heading },
       sectors: [turtle.marks.s1 * scaleTs, turtle.marks.s2 * scaleTs],
@@ -480,6 +489,9 @@
       gridSlots,
       corners,
       surfaces: SURF,
+      theme: cfg.theme,
+      brakeCorners: cfg.brakeCorners.slice(),
+      runoffSurface: cfg.runoffSurface,
       geo: {
         N, ds, L, X, Y, S, TX, TY, SL, NX, NY, KAPPA, HW, KE, RE, RT, SE, SB,
         VERGE, BARRIER, CELL, GX0, GY0, GW, GH, cellStart, cellItems,

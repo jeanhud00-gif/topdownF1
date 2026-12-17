@@ -377,7 +377,7 @@
     _toast(ctx, input, W, H, k, now) {
       if (!input || !input.config || !(now - input.lastSettingChange < 2200)) return;
       const c = input.config;
-      const s = 'TC ' + (input.tcEnabled ? 'ON' : 'OFF') + '  ·  Frein assisté ' + (input.brakeAssist ? 'ON' : 'OFF') + '  ·  Boîte ' + (input.autoGear ? 'AUTO' : 'MANUELLE') + '  ·  Zone morte ' + c.padDeadzone.toFixed(2) + '  ·  Courbe ' + c.padCurve.toFixed(1);
+      const s = 'TC ' + (input.tcEnabled ? 'ON' : 'OFF') + '  ·  Fantôme ' + (input.ghostEnabled ? 'ON' : 'OFF') + '  ·  Frein assisté ' + (input.brakeAssist ? 'ON' : 'OFF') + '  ·  Boîte ' + (input.autoGear ? 'AUTO' : 'MANUELLE') + '  ·  Zone morte ' + c.padDeadzone.toFixed(2) + '  ·  Courbe ' + c.padCurve.toFixed(1);
       ctx.font = '700 ' + Math.round(13 * k) + 'px ' + SANS;
       const tw = ctx.measureText(s).width + 24 * k, y = H - 170 * k;
       rrect(ctx, W / 2 - tw / 2, y - 18 * k, tw, 26 * k, 5 * k);
@@ -402,7 +402,8 @@
         ['Recommencer', L('reset', 'R'), 'View / Back'],
         ['Pause', L('pause', 'Échap'), 'Menu / Start'],
         ['Aide', L('help', 'H', 1), 'Croix ↓'],
-        ['Zone morte − / +', L('dzDown', '1') + ' / ' + L('dzUp', '2'), 'Croix ← / →'],
+        ['Fantôme on / off', L('ghost', 'K'), 'Y (en pause)'],
+        ['Zone morte − / +', L('dzDown', '1') + ' / ' + L('dzUp', '2'), 'Croix ← / → (en course)'],
         ['Courbe stick − / +', L('curveDown', '3') + ' / ' + L('curveUp', '4'), '—'],
       ];
     },
@@ -433,19 +434,69 @@
       text(ctx, L('help', 'H', 1) + ' : masquer / afficher', x + w / 2, y + h - 10 * k, 10 * k, C.dim, 'center', SANS, '600');
     },
 
+    // choix du circuit + fantôme (état lu à chaque frame : input / race courants, aucune référence gardée)
+    _trackMenu(ctx, race, input, x, y, w, h, k) {
+      rrect(ctx, x, y, w, h, 5 * k);
+      ctx.fillStyle = 'rgba(255,255,255,0.05)'; ctx.fill();
+      let list = [];
+      try { list = input && typeof input.trackList === 'function' ? input.trackList() : []; } catch (e) { list = []; }
+      if (!list.length && race.track) list = [{ id: race.track.id, name: race.track.name || 'Circuit', length: race.L }];
+      const n = list.length;
+      const sel = n && input && typeof input.trackSel === 'number' ? clamp(input.trackSel, 0, n - 1) : 0;
+      const cur = n && input && typeof input.currentTrackIndex === 'function' ? input.currentTrackIndex() : 0;
+      const t = list[sel] || { name: '—' };
+      const pad = 14 * k, cy = y + 26 * k;
+      const multi = n > 1;
+
+      text(ctx, 'CIRCUIT', x + pad, cy, 11 * k, C.yellow, 'left', SANS, '800');
+      const name = (multi ? '◀  ' : '') + (t.name || t.id || '—') + (multi ? '  ▶' : '');
+      text(ctx, name, x + w / 2, cy + 2 * k, 20 * k, C.text, 'center', SANS, '800');
+      if (multi) text(ctx, (sel + 1) + ' / ' + n, x + w - pad, cy, 11 * k, C.dim, 'right', SANS, '700');
+
+      // ligne 2 : longueur · record · description
+      let best = null;
+      try { best = TDR.Race && TDR.Race.bestFor ? TDR.Race.bestFor(t) : null; } catch (e) { best = null; }
+      const lenKm = t.lengthKm > 0 ? t.lengthKm : t.length > 0 ? t.length / 1000 : null;
+      const info = [];
+      if (lenKm) info.push(lenKm.toFixed(2).replace('.', ',') + ' km');
+      if (t.description) info.push(t.description);
+      const y2 = cy + 22 * k;
+      text(ctx, 'RECORD ' + (best != null ? U.formatTime(best) : '—'), x + pad, y2, 12 * k, best != null ? C.purple : C.dim, 'left', MONO, '700');
+      if (info.length) {
+        ctx.font = '600 ' + Math.round(11 * k) + 'px ' + SANS;
+        let s = info.join('  ·  ');
+        const maxW = w - 2 * pad - 170 * k;
+        while (s.length > 4 && ctx.measureText(s).width > maxW) s = s.slice(0, -2);
+        if (s !== info.join('  ·  ')) s = s.replace(/\s+$/, '') + '…';
+        text(ctx, s, x + w - pad, y2, 11 * k, C.dim, 'right', SANS, '600');
+      }
+
+      // ligne 3 : action + fantôme
+      const y3 = y2 + 20 * k;
+      let hint = 'Circuit actuel';
+      if (multi) hint = sel === cur ? 'Circuit actuel  ·  ←/→ ou croix pour changer' : 'Entrée / A : charger ce circuit';
+      text(ctx, hint, x + pad, y3, 11 * k, sel === cur ? C.dim : C.green, 'left', SANS, '700');
+      const gOn = !!(input && input.ghostEnabled);
+      const src = race.ghostSource === 'best' ? 'meilleur tour' : race.ghostSource === 'last' ? 'dernier tour' : 'aucun tour';
+      text(ctx, 'FANTÔME ' + (gOn ? 'ACTIVÉ' : 'DÉSACTIVÉ') + (gOn ? '  (' + src + ')' : '') + '  ·  K / Y',
+        x + w - pad, y3, 11 * k, gOn ? C.text : C.dim, 'right', SANS, '700');
+    },
+
     _pause(ctx, race, input, W, H, k) {
       ctx.fillStyle = 'rgba(5,6,9,0.72)';
       ctx.fillRect(0, 0, W, H);
       const rows = this._controls(input);
-      const lh = 24 * k;
-      const w = Math.min(W - 40 * k, 760 * k), h = 120 * k + rows.length * lh + 70 * k;
+      const lh = 22 * k, menuH = 86 * k;
+      const w = Math.min(W - 40 * k, 760 * k), h = 104 * k + menuH + rows.length * lh + 70 * k;
       const x = W / 2 - w / 2, y = Math.max(10 * k, H / 2 - h / 2);
       panel(ctx, x, y, w, h, k);
-      text(ctx, 'PAUSE', W / 2, y + 46 * k, 34 * k, C.text, 'center', SANS, '800');
-      text(ctx, 'Échap / Start pour reprendre', W / 2, y + 70 * k, 12 * k, C.dim, 'center', SANS, '600');
+      text(ctx, 'PAUSE', W / 2, y + 42 * k, 32 * k, C.text, 'center', SANS, '800');
+      text(ctx, 'Échap / Start pour reprendre', W / 2, y + 64 * k, 12 * k, C.dim, 'center', SANS, '600');
+
+      this._trackMenu(ctx, race, input, x + 20 * k, y + 78 * k, w - 40 * k, menuH - 8 * k, k);
 
       const c1 = x + 28 * k, c2 = x + w * 0.42, c3 = x + w * 0.72;
-      let cy = y + 108 * k;
+      let cy = y + 92 * k + menuH;
       text(ctx, 'ACTION', c1, cy, 11 * k, C.yellow, 'left', SANS, '800');
       text(ctx, 'CLAVIER', c2, cy, 11 * k, C.yellow, 'left', SANS, '800');
       text(ctx, 'MANETTE', c3, cy, 11 * k, C.yellow, 'left', SANS, '800');
@@ -453,9 +504,9 @@
       ctx.fillStyle = C.border; ctx.fillRect(c1, cy, w - 56 * k, 1);
       rows.forEach((r) => {
         cy += lh;
-        text(ctx, r[0], c1, cy, 14 * k, C.dim, 'left', SANS, '600');
-        text(ctx, r[1], c2, cy, 14 * k, C.text, 'left', SANS, '700');
-        text(ctx, r[2], c3, cy, 14 * k, C.text, 'left', SANS, '700');
+        text(ctx, r[0], c1, cy, 13 * k, C.dim, 'left', SANS, '600');
+        text(ctx, r[1], c2, cy, 13 * k, C.text, 'left', SANS, '700');
+        text(ctx, r[2], c3, cy, 13 * k, C.text, 'left', SANS, '700');
       });
       cy += 34 * k;
       const cfg = input && input.config;

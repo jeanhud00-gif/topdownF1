@@ -57,7 +57,9 @@ Contact mur : si `surface.type === 'wall'`, la physique gère la collision (`tra
 
 ## 2. MONDE — `TDR.createTrack()` + `TDR.Camera` + `TDR.Renderer` (src/world/)
 ```js
-const track = TDR.createTrack()
+TDR.TRACKS                          // [{id, name, lengthKm?, description?}] — 1er = défaut
+const track = TDR.createTrack(id?)  // id absent/inconnu → TDR.TRACKS[0]
+track.id, track.name                // id stable (clé de sauvegarde des records), nom affiché
 track.length                        // m, longueur ligne centrale
 track.startPose                     // {x, y, heading} sur la grille
 track.sectors                       // [s1, s2] abscisses (m) des fins de secteurs 1 et 2 (secteur 3 finit à la ligne)
@@ -100,6 +102,9 @@ race.paused
 
 TDR.HUD.render(ctx, car, race, input, renderer)   // tout l'overlay écran (+ appelle renderer.renderMinimap)
 ```
+
+## Changement de circuit
+`TDR.game.loadTrack(id)` (main.js) reconstruit track + race + renderer, replace la voiture sur la grille et mémorise l'id (localStorage `tdr.trackId`). Le menu (GAMEPLAY) l'appelle ; ne jamais garder de référence au track/race/renderer d'avant : toujours relire `TDR.game.track/race/renderer`, ou recevoir les nouveaux via setRace.
 
 ## Écran
 Taille écran en pixels CSS : `ctx.canvas.logicalWidth`, `ctx.canvas.logicalHeight`. Le DPR est déjà appliqué par main.js : dessiner en pixels CSS.

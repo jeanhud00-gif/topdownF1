@@ -1,7 +1,8 @@
 (function () {
   'use strict';
   // TDR.Input — clavier (rampes) + manette (Gamepad API, mapping standard), boîte manuelle/auto.
-  // Contrat : CONTRACTS.md §3. Extra : front `camera`, input.setCar(car), input.autoGear, input.showHelp.
+  // Contrat : CONTRACTS.md §3. Extra : front `camera`, input.setCar(car), input.setRace(race), input.autoGear, input.showHelp,
+  // menu circuit en pause (trackList, trackSel, currentTrackIndex → TDR.game.loadTrack), toggleGhost (K).
   const TDR = window.TDR;
   const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
@@ -31,6 +32,8 @@
     tc: ['KeyT'],
     brakeAssist: ['KeyF'],
     help: ['KeyH', 'F1'],
+    ghost: ['KeyK'],
+    menuOk: ['Enter', 'NumpadEnter'],
     dzDown: ['Digit1'], dzUp: ['Digit2'],
     curveDown: ['Digit3'], curveUp: ['Digit4'],
   };
@@ -43,7 +46,7 @@
   const AZERTY = { KeyQ: 'A', KeyW: 'Z', KeyA: 'Q', KeyZ: 'W', Semicolon: 'M', KeyM: ',' };
   const NICE = {
     ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', ShiftLeft: 'Maj', ShiftRight: 'Maj',
-    Escape: 'Échap', PageUp: 'PgUp', PageDown: 'PgDn', NumpadAdd: 'Num+', NumpadSubtract: 'Num-', Space: 'Espace',
+    Escape: 'Échap', Enter: 'Entrée', NumpadEnter: 'Entrée', PageUp: 'PgUp', PageDown: 'PgDn', NumpadAdd: 'Num+', NumpadSubtract: 'Num-', Space: 'Espace',
   };
 
   class Input {
@@ -104,8 +107,53 @@
     }
 
     setCar(car) { this.car = car; }
-    setRace(race) { this.race = race; } // optionnel : repli sur TDR.game.race
+    setRace(race) { this.race = race; this._wasPaused = false; } // optionnel : repli sur TDR.game.race
     _getCar() { return this.car || (TDR.game && TDR.game.car) || null; }
+    _getRace() { return this.race || (TDR.game && TDR.game.race) || null; }
+
+    // --- menu circuit (écran de pause) ------------------------------------------
+    // liste des circuits : TDR.TRACKS, sinon le circuit courant seul
+    trackList() {
+      if (Array.isArray(TDR.TRACKS) && TDR.TRACKS.length) return TDR.TRACKS;
+      const race = this._getRace(), tr = race && race.track;
+      if (!tr) return [];
+      return [{ id: tr.id, name: tr.name || 'Circuit', lengthKm: race.L / 1000, length: race.L }];
+    }
+    currentTrackIndex() {
+      const list = this.trackList(), race = this._getRace(), tr = race && race.track;
+      if (!tr) return 0;
+      for (let i = 0; i < list.length; i++) if (tr.id != null && list[i].id === tr.id) return i;
+      for (let i = 0; i < list.length; i++) if (list[i].name === tr.name) return i;
+      return 0;
+    }
+    get trackSel() {
+      const n = this.trackList().length;
+      if (!n) return 0;
+      return this._trackSel == null ? this.currentTrackIndex() : ((this._trackSel % n) + n) % n;
+    }
+    _menu(race, pe) {
+      const list = this.trackList();
+      if (race.paused && !this._wasPaused) this._trackSel = this.currentTrackIndex(); // ouverture de la pause
+      this._wasPaused = !!race.paused;
+      if (!race.paused || !list.length) return;
+      if (this._edge('left') || pe(PAD.LEFT)) this._trackSel = this.trackSel - 1;
+      if (this._edge('right') || pe(PAD.RIGHT)) this._trackSel = this.trackSel + 1;
+      if (this._edge('menuOk') || pe(PAD.A)) {
+        const t = list[this.trackSel];
+        if (t && this.trackSel !== this.currentTrackIndex() && TDR.game && typeof TDR.game.loadTrack === 'function') {
+          this._trackSel = null;
+          TDR.game.loadTrack(t.id); // rappelle setRace(nouvelle course)
+        }
+      }
+    }
+    toggleGhost() {
+      const on = TDR.Race && TDR.Race.setGhostEnabled ? TDR.Race.setGhostEnabled(!TDR.Race.ghostEnabled()) : false;
+      const race = this._getRace();
+      if (!on && race) race.ghost = null;
+      this.lastSettingChange = performance.now();
+      return on;
+    }
+    get ghostEnabled() { return !!(TDR.Race && TDR.Race.ghostEnabled && TDR.Race.ghostEnabled()); }
     get tcEnabled() { return this.tc != null ? this.tc : this.source === 'keyboard'; }
 
     // plafond de la consigne de frein clavier : 1.0 au-dessus de 200 km/h -> 0.75 à 80 km/h et en dessous
@@ -242,6 +290,8 @@
       let brake = usePad ? pad.brake : this._brk;
       const steer = usePad ? pad.steer : this._steer;
       const pe = pad ? pad.edge : () => false;
+      const race = this._getRace();
+      const inPause = !!(race && race.paused);
 
       const out = {
         throttle: 0, brake: 0, steer: clamp(steer, -1, 1),
@@ -249,16 +299,20 @@
         shiftDown: this._edge('shiftDown') || pe(PAD.LB) || pe(PAD.X),
         reset: this._edge('reset') || pe(PAD.BACK),
         pause: this._edge('pause') || pe(PAD.START),
-        camera: this._edge('camera') || pe(PAD.Y) || pe(PAD.R3),
+        camera: this._edge('camera') || (!inPause && pe(PAD.Y)) || pe(PAD.R3),
         source: this.source,
       };
+
+      // pause : choix du circuit (←/→ ou croix, Entrée ou A), fantôme (K, ou Y en pause)
+      if (race) this._menu(race, pe);
+      if (this._edge('ghost') || (inPause && pe(PAD.Y))) this.toggleGhost();
 
       if (this._edge('autoGear') || pe(PAD.UP)) { this.autoGear = !this.autoGear; this.lastSettingChange = performance.now(); this._persist(); }
       if (this._edge('tc') || pe(PAD.B)) { this.tc = !this.tcEnabled; this.lastSettingChange = performance.now(); this._persist(); }
       if (this._edge('brakeAssist')) { this.brakeAssist = !this.brakeAssist; this.lastSettingChange = performance.now(); this._persist(); }
       if (this._edge('help') || pe(PAD.DOWN)) { if (this.showHelp) this.dismissHelp(); else this.showHelp = true; }
-      if (this._edge('dzDown') || pe(PAD.LEFT)) this._changeSetting('padDeadzone', -0.01, 0, 0.4);
-      if (this._edge('dzUp') || pe(PAD.RIGHT)) this._changeSetting('padDeadzone', 0.01, 0, 0.4);
+      if (this._edge('dzDown') || (!inPause && pe(PAD.LEFT))) this._changeSetting('padDeadzone', -0.01, 0, 0.4);
+      if (this._edge('dzUp') || (!inPause && pe(PAD.RIGHT))) this._changeSetting('padDeadzone', 0.01, 0, 0.4);
       if (this._edge('curveDown')) this._changeSetting('padCurve', -0.1, 1, 3);
       if (this._edge('curveUp')) this._changeSetting('padCurve', 0.1, 1, 3);
       this._edges = Object.create(null);
