@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>TDR — Top-Down Racer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<!-- core (superviseur) -->
+<script src="src/core.js"></script>
+
+<!-- physique (agent PHYSIQUE) -->
+<script src="src/physics/carParams.js"></script>
+<script src="src/physics/car.js"></script>
+
+<!-- monde (agent MONDE) -->
+<script src="src/world/track.js"></script>
+<script src="src/world/camera.js"></script>
+<script src="src/world/renderer.js"></script>
+
+<!-- gameplay (agent GAMEPLAY) -->
+<script src="src/game/input.js"></script>
+<script src="src/game/race.js"></script>
+<script src="src/game/hud.js"></script>
+
+<!-- boucle (superviseur) -->
+<script src="src/main.js"></script>
+</body>
+</html>
